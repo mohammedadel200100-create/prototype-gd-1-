@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Safety Monitor</title>
+<style>
+  :root{--bg:#0f1419;--panel:#1a212b;--line:#2a3340;--text:#e6ebf1;--muted:#8a96a6;
+        --crit:#ef4444;--warn:#f59e0b;--info:#3b82f6;--ok:#22c55e}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,sans-serif}
+  header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line)}
+  h1{font-size:16px;margin:0;flex:1} .pill{padding:2px 10px;border-radius:99px;font-size:12px;background:var(--line);color:var(--muted)}
+  .pill.on{background:#16361f;color:var(--ok)} .pill.off{background:#3a1717;color:var(--crit)}
+  main{display:grid;grid-template-columns:minmax(0,2fr) minmax(320px,1fr);gap:16px;padding:16px 20px}
+  @media(max-width:900px){main{grid-template-columns:1fr}}
+  h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 10px}
+  .cams{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
+  .cam{background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .cam .bar{display:flex;justify-content:space-between;padding:8px 12px;font-size:13px}
+  .cam img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:#000}
+  .cam.flash{outline:2px solid var(--crit)}
+  .feed{background:var(--panel);border:1px solid var(--line);border-radius:8px;max-height:80vh;overflow:auto}
+  .alert{display:grid;grid-template-columns:72px 1fr auto;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line);border-left:4px solid var(--warn)}
+  .alert.critical{border-left-color:var(--crit)} .alert.info{border-left-color:var(--info)} .alert.acked{opacity:.5}
+  .alert img{width:72px;height:48px;object-fit:cover;border-radius:4px;background:#000}
+  .alert .t{font-weight:600} .alert .m{color:var(--muted);font-size:12px}
+  button{background:var(--line);color:var(--text);border:0;border-radius:6px;padding:6px 10px;cursor:pointer;align-self:center}
+  button:hover{background:#3a4556} .empty{padding:20px;color:var(--muted);text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>Safety Monitor</h1>
+  <span id="conn" class="pill off">disconnected</span>
+  <span class="pill" id="count">0 unacknowledged</span>
+</header>
+<main>
+  <section><h2>Live cameras</h2><div class="cams" id="cams"><div class="empty">No cameras yet. Push a frame to /api/cameras/{id}/frame.</div></div></section>
+  <section><h2>Alerts</h2><div class="feed" id="feed"><div class="empty">No alerts yet.</div></div></section>
+</main>
+<script src="lib/signalr.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const alerts = new Map();
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function render(){
+  const list = [...alerts.values()].sort((a,b)=>b.id-a.id);
+  $('count').textContent = list.filter(a=>!a.acknowledged).length + ' unacknowledged';
+  if(!list.length){ $('feed').innerHTML='<div class="empty">No alerts yet.</div>'; return; }
+  $('feed').innerHTML = list.map(a => `
+    <div class="alert ${esc(a.severity)} ${a.acknowledged?'acked':''}">
+      ${a.snapshotUrl ? `<img src="${esc(a.snapshotUrl)}" alt="">` : '<div></div>'}
+      <div><div class="t">${esc(a.message)}</div>
+        <div class="m">${esc(a.cameraId)}${a.zone?' · '+esc(a.zone):''} · ${new Date(a.timestamp).toLocaleTimeString()}${a.confidence!=null?' · '+Math.round(a.confidence*100)+'%':''}</div></div>
+      ${a.acknowledged?'<span class="m">acked</span>':`<button data-id="${a.id}">Acknowledge</button>`}
+    </div>`).join('');
+}
+$('feed').addEventListener('click', e => {
+  const id = e.target.dataset?.id; if(!id) return;
+  fetch(`/api/alerts/${id}/acknowledge`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+});
+
+async function refreshCams(){
+  try{
+    const cams = await (await fetch('/api/cameras')).json();
+    const box = $('cams');
+    if(!cams.length) return;
+    box.querySelector('.empty')?.remove();
+    for(const c of cams){
+      let el = document.getElementById('cam-'+c.id);
+      if(!el){
+        el = document.createElement('div'); el.className='cam'; el.id='cam-'+c.id;
+        el.innerHTML = `<div class="bar"><span>${esc(c.id)}</span><span class="pill"></span></div><img src="${esc(c.streamUrl)}" alt="${esc(c.id)}">`;
+        box.appendChild(el);
+      }
+      const p = el.querySelector('.pill'); p.textContent = c.online?'live':'offline'; p.className = 'pill '+(c.online?'on':'off');
+    }
+  }catch{}
+}
+setInterval(refreshCams, 2000); refreshCams();
+
+function flash(cameraId){ const el=document.getElementById('cam-'+cameraId); if(!el) return; el.classList.add('flash'); setTimeout(()=>el.classList.remove('flash'),1500); }
+
+(async()=>{
+  const first = await (await fetch('/api/alerts?limit=100')).json();
+  first.forEach(a=>alerts.set(a.id,a)); render();
+  const conn = new signalR.HubConnectionBuilder().withUrl('/hubs/alerts').withAutomaticReconnect().build();
+  conn.on('alert', a => { alerts.set(a.id,a); render(); flash(a.cameraId); });
+  conn.on('alertAcknowledged', a => { alerts.set(a.id,a); render(); });
+  const set = (t,on)=>{ $('conn').textContent=t; $('conn').className='pill '+(on?'on':'off'); };
+  conn.onreconnecting(()=>set('reconnecting…',false)); conn.onreconnected(()=>set('connected',true)); conn.onclose(()=>set('disconnected',false));
+  try{ await conn.start(); set('connected',true);}catch{ set('disconnected',false); }
+})();
+</script>
+</body>
+</html>
